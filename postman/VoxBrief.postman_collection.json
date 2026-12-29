@@ -1,0 +1,207 @@
+{
+  "info": {
+    "name": "VoxBrief 录音转写与摘要",
+    "description": "先在 01 的 Body 中选择本地文件并发送。反复发送 02 查询进度，完成后用 04 查看摘要。05 只重试失败任务，06 会删除当前录音。",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "base_url",
+      "value": "http://127.0.0.1:8000",
+      "type": "string"
+    },
+    {
+      "key": "recording_id",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "task_id",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "retry_source_id",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "idempotency_key",
+      "value": "weekly-demo-1",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "01 上传录音",
+      "request": {
+        "method": "POST",
+        "url": "{{base_url}}/v1/recordings",
+        "description": "在 Body 的 file 字段选择 wav、mp3、m4a 或 aac 文件。可勾选 Idempotency-Key 验证同键重发。",
+        "header": [
+          {
+            "key": "Idempotency-Key",
+            "value": "{{idempotency_key}}",
+            "disabled": true
+          }
+        ],
+        "body": {
+          "mode": "formdata",
+          "formdata": [
+            {
+              "key": "file",
+              "type": "file",
+              "src": null
+            }
+          ]
+        }
+      },
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.collectionVariables.set(\"recording_id\", \"\");",
+              "pm.collectionVariables.set(\"task_id\", \"\");",
+              "pm.collectionVariables.set(\"retry_source_id\", \"\");"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"新任务已受理或命中原任务\", () => pm.expect(pm.response.code).to.be.oneOf([202, 200]));",
+              "const bodyJson = pm.response.json();",
+              "if (pm.response.code === 202 || pm.response.code === 200) {",
+              "    pm.collectionVariables.set(\"recording_id\", bodyJson.recording_id);",
+              "    pm.collectionVariables.set(\"task_id\", bodyJson.task_id);",
+              "    pm.collectionVariables.set(\"retry_source_id\", bodyJson.task_id);",
+              "    pm.test(\"Location 指向本次任务\", () => pm.expect(pm.response.headers.get(\"Location\")).to.eql(\"/v1/tasks/\" + bodyJson.task_id));",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "02 查询任务进度",
+      "request": {
+        "method": "GET",
+        "url": "{{base_url}}/v1/tasks/{{task_id}}",
+        "description": "可重复发送。pending 时查看 next_stage 和 next_run_at，failed 时查看 task_error。"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"查询成功\", () => pm.expect(pm.response.code).to.be.oneOf([200]));",
+              "const bodyJson = pm.response.json();",
+              "pm.test(\"任务 ID 一致\", () => pm.expect(bodyJson.task_id).to.eql(pm.collectionVariables.get(\"task_id\")));",
+              "if (bodyJson.status === \"failed\") pm.collectionVariables.set(\"retry_source_id\", bodyJson.task_id);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "03 分页查看录音",
+      "request": {
+        "method": "GET",
+        "url": "{{base_url}}/v1/recordings?page=1&page_size=20",
+        "description": "按录音创建时间倒序查看每条录音的最新任务。"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"查询成功\", () => pm.expect(pm.response.code).to.be.oneOf([200]));",
+              "pm.test(\"返回分页列表\", () => pm.expect(pm.response.json().items).to.be.an(\"array\"));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "04 查看转写与摘要",
+      "request": {
+        "method": "GET",
+        "url": "{{base_url}}/v1/recordings/{{recording_id}}",
+        "description": "读取最新任务。转写完成可先读 transcript，done 后 result 中有摘要、要点和待办。"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"查询成功\", () => pm.expect(pm.response.code).to.be.oneOf([200]));",
+              "const bodyJson = pm.response.json();",
+              "pm.test(\"录音 ID 一致\", () => pm.expect(bodyJson.recording_id).to.eql(pm.collectionVariables.get(\"recording_id\")));",
+              "if (bodyJson.latest_task.status === \"done\") {",
+              "    pm.test(\"摘要包含三个字段\", () => pm.expect(bodyJson.result).to.have.all.keys(\"summary\", \"key_points\", \"todos\"));",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "05 重试失败任务",
+      "request": {
+        "method": "POST",
+        "url": "{{base_url}}/v1/tasks/{{retry_source_id}}/retry",
+        "description": "有失败任务时自动保存新任务 ID。再次发送验证不会创建第二个后继。当前任务未失败时应返回 409。"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"新建重试、重复命中或状态不允许\", () => pm.expect(pm.response.code).to.be.oneOf([202, 200, 409]));",
+              "const bodyJson = pm.response.json();",
+              "if (pm.response.code === 409) {",
+              "    pm.test(\"仅允许重试失败任务\", () => pm.expect(bodyJson.code).to.eql(\"TASK_NOT_RETRYABLE\"));",
+              "} else if (pm.response.code === 202 || pm.response.code === 200) {",
+              "    pm.collectionVariables.set(\"task_id\", bodyJson.task_id);",
+              "    pm.test(\"Location 指向本次任务\", () => pm.expect(pm.response.headers.get(\"Location\")).to.eql(\"/v1/tasks/\" + bodyJson.task_id));",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "06 删除当前录音",
+      "request": {
+        "method": "DELETE",
+        "url": "{{base_url}}/v1/recordings/{{recording_id}}",
+        "description": "删除当前录音、文件和所有历史任务，请在查看结果后单独发送。"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"删除成功\", () => pm.expect(pm.response.code).to.be.oneOf([204]));",
+              "pm.test(\"无响应体\", () => pm.expect(pm.response.text()).to.eql(\"\"));",
+              "if (pm.response.code === 204) {",
+              "    pm.collectionVariables.set(\"recording_id\", \"\");",
+              "    pm.collectionVariables.set(\"task_id\", \"\");",
+              "    pm.collectionVariables.set(\"retry_source_id\", \"\");",
+              "}"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
