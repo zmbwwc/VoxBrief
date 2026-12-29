@@ -1,10 +1,13 @@
 import asyncio
+from datetime import datetime
 from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import update
 
-from voxbrief.storage import Storage
+from voxbrief.db import Recording
+from voxbrief.storage import MAX_BYTES, Storage
 
 
 @pytest.mark.parametrize("suffix", ["wav", "Mp3", "m4a", "aac"])
@@ -118,3 +121,69 @@ async def test_upload_key_validation(client):
         "/v1/recordings", headers={"Idempotency-Key": "~" * 128}, files={"file": ("a.wav", b"")}
     )
     assert response.status_code == 202
+
+
+async def test_file_size_boundary_and_filename(client, tmp_path):
+    audio = tmp_path / "source.wav"
+    # 用稀疏文件测试实际上传边界，不在进程内构造两个大字节串。
+    with audio.open("w+b") as stream:
+        stream.truncate(MAX_BYTES)
+        response = await client.post(
+            "/v1/recordings", files={"file": ("../../会议.WAV", stream, "application/octet-stream")}
+        )
+        assert response.status_code == 202
+        rec = "/v1/recordings/" + response.json()["recording_id"]
+        detail = (await client.get(rec)).json()
+        assert detail["original_filename"] == "会议.WAV" and detail["size_bytes"] == MAX_BYTES
+        (stored,) = (tmp_path / "recordings").iterdir()
+        assert stored.name != "会议.WAV" and stored.stat().st_size == MAX_BYTES
+        stream.truncate(MAX_BYTES + 1)
+        stream.seek(0)
+        response = await client.post("/v1/recordings", files={"file": ("a.wav", stream)})
+    assert response.status_code == 413 and response.json()["code"] == "FILE_TOO_LARGE"
+    assert not list((tmp_path / "staging").iterdir())
+    assert list((tmp_path / "recordings").iterdir()) == [stored]
+    assert (await client.get("/v1/recordings")).json()["total"] == 1
+
+
+async def test_list_same_creation_time(client, sessions):
+    ids = []
+    for _ in range(3):
+        response = await client.post("/v1/recordings", files={"file": ("same.m4a", b"x")})
+        ids.append(response.json()["recording_id"])
+    async with sessions.begin() as db:
+        await db.execute(update(Recording).values(created_at=datetime(2026, 1, 1)))
+    rows = (await client.get("/v1/recordings?page_size=100")).json()["items"]
+    assert len(set(ids)) == 3
+    assert [x["recording_id"] for x in rows] == sorted(ids, reverse=True)
+
+
+async def test_form_and_route_errors(client):
+    for response, status, code in [
+        (
+            await client.post(
+                "/v1/recordings", content=b"broken", headers={"Content-Type": "multipart/form-data"}
+            ),
+            400,
+            "INVALID_MULTIPART",
+        ),
+        (
+            await client.post("/v1/recordings", files={"file": (None, "text")}),
+            400,
+            "INVALID_FILE_FIELD",
+        ),
+        (
+            await client.post("/v1/recordings", files={"other": ("a.mp3", b"x")}),
+            400,
+            "FILE_REQUIRED",
+        ),
+        (await client.post("/v1/tasks/bad/retry"), 400, "INVALID_TASK_ID"),
+        (await client.post(f"/v1/tasks/{uuid4()}/retry"), 404, "TASK_NOT_FOUND"),
+        (await client.delete("/v1/recordings/bad"), 400, "INVALID_RECORDING_ID"),
+        (await client.get("/v1/missing"), 404, "ROUTE_NOT_FOUND"),
+        (await client.put("/v1/recordings"), 405, "METHOD_NOT_ALLOWED"),
+    ]:
+        assert response.status_code == status and response.json()["code"] == code
+        assert set(response.json()) == {"code", "message", "field", "request_id"}
+        assert response.headers["x-request-id"] == response.json()["request_id"]
+        assert response.headers["cache-control"] == "no-store"
