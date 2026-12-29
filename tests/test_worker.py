@@ -1,11 +1,13 @@
 import asyncio
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock
 
 import httpx
+from sqlalchemy import update
 
 from voxbrief import worker
-from voxbrief.ai import DeepSeek, Summary
-from voxbrief.db import NOW
+from voxbrief.ai import DeepSeek, ProcessingError, Summary
+from voxbrief.db import NOW, Task
 from voxbrief.main import create_app
 from voxbrief.settings import Settings
 from voxbrief.storage import Storage
@@ -204,3 +206,40 @@ async def test_delete_can_resume_after_file_error(client, monkeypatch, tmp_path)
     assert len(list((tmp_path / "recordings").iterdir())) == 1
     assert (await client.delete(rec)).status_code == 204
     assert not list((tmp_path / "recordings").iterdir())
+
+
+async def test_retry_budget_is_shared_across_stages(client, sessions, tmp_path, monkeypatch):
+    ids = await upload(client)
+    path = "/v1/tasks/" + ids["task_id"]
+    asr = AsyncMock(side_effect=[ProcessingError("ASR_FAILED", "转写失败"), "原文"])
+    monkeypatch.setattr(worker, "transcribe", asr)
+    model = AsyncMock()
+    model.summarize.side_effect = ProcessingError("LLM_TIMEOUT", "请求超时")
+
+    for run, delay in enumerate((2, 4, 8, None), 1):
+        job = await worker.claim(sessions)
+        assert job.run_no == run
+        assert (await client.get(path)).json()["task_error"] is None
+        await worker.process(sessions, Storage(tmp_path), model, job)
+        info = (await client.get(path)).json()
+        assert info["task_error"]["code"] == ("ASR_FAILED" if run == 1 else "LLM_TIMEOUT")
+        assert info["retry_count"] == min(run, 3)
+        if delay:
+            assert info["status"] == "pending"
+            assert info["next_stage"] == ("transcribing" if run == 1 else "summarizing")
+            due = datetime.fromisoformat(info["next_run_at"])
+            assert due - datetime.fromisoformat(info["updated_at"]) == timedelta(seconds=delay)
+            assert (await client.post(path + "/retry")).status_code == 409
+            assert await worker.claim(sessions) is None
+            # 只推进这条任务的到期时间，无需让测试真实等待 14 秒。
+            async with sessions.begin() as db:
+                await db.execute(update(Task).where(Task.id == job.id).values(next_run_at=NOW))
+
+    assert info["status"] == "failed" and info["finished_at"] and not info["next_run_at"]
+    assert asr.await_count == 2 and model.summarize.await_count == 3
+    assert (await client.get("/v1/recordings/" + ids["recording_id"])).json()[
+        "transcript"
+    ] == "原文"
+    retry = await client.post(path + "/retry")
+    assert retry.status_code == 202
+    assert (await client.get(retry.headers["location"])).json()["next_stage"] == "summarizing"

@@ -3,7 +3,7 @@ import logging
 from dataclasses import dataclass
 from uuid import UUID, uuid4
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import undefer
 
@@ -12,6 +12,7 @@ from .db import NOW, Recording, Task
 from .storage import Storage
 
 log = logging.getLogger(__name__)
+BACKOFF = (2, 4, 8)
 
 
 @dataclass(frozen=True)
@@ -111,17 +112,23 @@ async def process(sessions, storage: Storage, model: DeepSeek, job: Job):
         else:
             log.error("task=%s %s unexpected=%s", job.id, stage, type(exc).__name__)
             error = ProcessingError("PROCESSING_FAILED", "处理任务时出现异常")
-        await transition(
-            sessions,
-            job,
-            stage,
-            "failed",
-            claim_token=None,
-            finished_at=NOW,
-            error_stage=stage,
-            error_code=error.code,
-            error_message=error.message,
+        failure = dict(
+            claim_token=None, error_stage=stage, error_code=error.code, error_message=error.message
         )
+        # 两个阶段共用重试次数，退避期间释放协程去领取其他任务。
+        if job.retry_count < len(BACKOFF):
+            delay = BACKOFF[job.retry_count]
+            await transition(
+                sessions,
+                job,
+                stage,
+                "pending",
+                retry_count=job.retry_count + 1,
+                next_run_at=func.timestampadd(text("SECOND"), delay, NOW),
+                **failure,
+            )
+        else:
+            await transition(sessions, job, stage, "failed", finished_at=NOW, **failure)
         return
     await transition(
         sessions, job, stage, "done", result=summary.model_dump(), claim_token=None, finished_at=NOW
