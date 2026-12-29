@@ -4,6 +4,8 @@ from uuid import UUID
 
 from pydantic import UUID4, BaseModel, BeforeValidator, PlainSerializer
 
+from .ai import Summary
+
 
 def standard_uuid(value):
     if isinstance(value, str) and str(UUID(value)) != value.lower():
@@ -42,3 +44,29 @@ class TaskInfo(Accepted):
     updated_at: Timestamp
     started_at: Timestamp | None
     finished_at: Timestamp | None
+
+
+class LatestTask(BaseModel):
+    task_id: UUID
+    task_no: int
+    status: Status
+
+
+class RecordingItem(BaseModel):
+    recording_id: UUID
+    original_filename: str
+    size_bytes: int
+    created_at: Timestamp
+    latest_task: LatestTask
+
+
+class RecordingDetail(RecordingItem):
+    transcript: str | None
+    result: Summary | None
+
+
+class RecordingPage(BaseModel):
+    page: int
+    page_size: int
+    total: int
+    items: list[RecordingItem]

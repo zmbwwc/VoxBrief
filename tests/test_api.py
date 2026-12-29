@@ -44,3 +44,29 @@ async def test_errors(client):
         assert response.status_code == status
         assert response.json()["code"] == code
         assert response.headers["X-Request-ID"] == response.json()["request_id"]
+
+
+async def test_recording_pages(client):
+    assert (await client.get("/v1/recordings")).json() == {
+        "page": 1,
+        "page_size": 20,
+        "total": 0,
+        "items": [],
+    }
+    for qs in ("page=0", "page_size=101", "page=1&page=1", "page=2.0", "page="):
+        response = await client.get("/v1/recordings?" + qs)
+        assert response.status_code == 400
+        assert response.json()["code"] == "INVALID_PAGINATION"
+    for name in ["a.wav", "b.m4a", "c.mp3"]:
+        latest = (await client.post("/v1/recordings", files={"file": (name, b"")})).json()
+
+    page = (await client.get("/v1/recordings?page=1&page_size=2")).json()
+    assert page["total"] == 3
+    assert [item["original_filename"] for item in page["items"]] == ["c.mp3", "b.m4a"]
+    assert "transcript" not in page["items"][0]
+    assert (await client.get("/v1/recordings?page=4&page_size=1")).json()["items"] == []
+    result = (await client.get("/v1/recordings/" + latest["recording_id"])).json()
+    assert result["latest_task"]["task_id"] == latest["task_id"]
+    assert result["result"] is None and result["transcript"] is None
+    assert (await client.get("/v1/recordings/invalid")).status_code == 400
+    assert (await client.get(f"/v1/recordings/{uuid4()}")).status_code == 404

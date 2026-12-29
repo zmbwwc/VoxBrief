@@ -1,7 +1,7 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import APIRouter, FastAPI, Request, Response
+from fastapi import APIRouter, FastAPI, Query, Request, Response
 from python_multipart.exceptions import MultipartParseError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from starlette.datastructures import UploadFile
@@ -9,7 +9,7 @@ from starlette.datastructures import UploadFile
 from . import recordings, tasks
 from .db import make_engine
 from .errors import ApiError, install_errors
-from .schemas import Accepted, PathID, TaskInfo
+from .schemas import Accepted, PathID, RecordingDetail, RecordingPage, TaskInfo
 from .settings import Settings
 from .storage import Storage
 
@@ -61,6 +61,24 @@ async def upload_recording(request: Request, response: Response) -> Accepted:
 @router.get("/tasks/{task_id}", summary="查询任务进度")
 async def task_status(task_id: PathID, request: Request) -> TaskInfo:
     return await tasks.get_task(request.app.state.sessions, task_id)
+
+
+@router.get("/recordings", summary="分页查询录音")
+async def recording_list(
+    request: Request,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+) -> RecordingPage:
+    for field in ("page", "page_size"):
+        values = request.query_params.getlist(field)
+        if len(values) > 1 or (values and not (values[0].isascii() and values[0].isdigit())):
+            raise ApiError(400, "INVALID_PAGINATION", "分页参数必须是单个正整数", field)
+    return await recordings.list_recordings(request.app.state.sessions, page, page_size)
+
+
+@router.get("/recordings/{id}", summary="查询转写和摘要")
+async def recording_detail(id: PathID, request: Request) -> RecordingDetail:
+    return await recordings.detail(request.app.state.sessions, id)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
