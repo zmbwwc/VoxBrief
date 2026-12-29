@@ -4,7 +4,8 @@ from dataclasses import dataclass
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, select, text, update
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import InterfaceError, OperationalError, SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.orm import undefer
 
 from .ai import DeepSeek, ProcessingError, transcribe
@@ -87,18 +88,24 @@ async def claim(sessions, token: UUID | None = None) -> Job | None:
 # 仅当本轮仍持有执行权时，才更新任务状态和处理结果。
 async def transition(sessions, job: Job, stage: str, status: str, **values) -> bool:
     # 删除或重启后，旧协程的结果没有写入权。
-    stmt = (
-        update(Task)
-        .where(
-            Task.id == job.id,
-            Task.status == stage,
-            Task.run_no == job.run_no,
-            Task.claim_token == job.token,
-        )
-        .values(status=status, **values)
-    )
-    async with sessions.begin() as db:
-        changed = (await db.execute(stmt)).rowcount == 1
+    owner = (Task.id == job.id, Task.run_no == job.run_no, Task.claim_token == job.token)
+    stmt = update(Task).where(*owner, Task.status == stage).values(status=status, **values)
+    retrying = False
+    while True:
+        try:
+            async with sessions.begin() as db:
+                changed = (await db.execute(stmt)).rowcount == 1
+                # 转写可能已提交但确认丢失，只有本轮仍持有任务才能继续摘要。
+                if retrying and not changed and status == "summarizing":
+                    current = select(Task.id).where(*owner, Task.status == status)
+                    changed = await db.scalar(current) is not None
+            break
+        except (OperationalError, InterfaceError, PoolTimeout) as exc:
+            # 保留本轮结果，只重试写库，不重复转写或调用模型。
+            log.warning("task=%s 写回暂时失败，稍后重试 %s", job.id, type(exc).__name__)
+            retrying = True
+            await asyncio.sleep(2)
+
     if changed:
         log.info(
             "task=%s run=%d %s -> %s error=%s",
@@ -168,7 +175,7 @@ async def consume(sessions, storage, model, interval: float):
                 await process(sessions, storage, model, job)
         except Exception as exc:
             log.error("任务调度中断 %s", type(exc).__name__)
-            # 即便领取或写回时丢失提交确认，也能按本轮标识查回未结束的任务。
+            # 领取时丢失提交确认或出现意外异常，按本轮标识查回未结束的任务。
             while True:
                 await asyncio.sleep(2)
                 try:

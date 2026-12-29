@@ -1,9 +1,11 @@
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, Mock
 
 import httpx
 from sqlalchemy import update
+from sqlalchemy.exc import OperationalError
 
 from voxbrief import recordings, worker
 from voxbrief.ai import DeepSeek, ProcessingError, Summary
@@ -42,6 +44,41 @@ async def test_complete_flow(client, sessions, tmp_path, monkeypatch):
     assert info["status"] == "done" and info["finished_at"]
     data = (await client.get(detail)).json()
     assert data["result"]["todos"] == [] and data["transcript"] == "测试原文"
+
+
+async def test_write_retry_keeps_processing_results(client, sessions, tmp_path, monkeypatch):
+    ids = await upload(client)
+    job = await worker.claim(sessions)
+    asr = AsyncMock(return_value="原文")
+    monkeypatch.setattr(worker, "transcribe", asr)
+    model = AsyncMock()
+    model.summarize.return_value = Summary(summary="首次生成的摘要", key_points=[], todos=[])
+    begin = sessions.begin
+    attempts = 0
+
+    @asynccontextmanager
+    async def unreliable_begin():
+        nonlocal attempts
+        attempts += 1
+        async with begin() as db:
+            yield db
+            if attempts == 3:
+                # 摘要已生成，但第一次写回回滚。
+                raise OperationalError(None, None, Exception("lock timeout"))
+        if attempts == 1:
+            # 转写已提交，只有提交确认丢失。
+            raise OperationalError(None, None, Exception("connection lost"))
+
+    monkeypatch.setattr(sessions, "begin", unreliable_begin)
+    async with asyncio.timeout(10):
+        await worker.process(sessions, Storage(tmp_path), model, job)
+
+    asr.assert_awaited_once()
+    model.summarize.assert_awaited_once_with("原文")
+    task = (await client.get("/v1/tasks/" + ids["task_id"])).json()
+    assert (task["status"], task["run_no"], task["retry_count"]) == ("done", 1, 0)
+    data = (await client.get("/v1/recordings/" + ids["recording_id"])).json()
+    assert data["result"]["summary"] == "首次生成的摘要"
 
 
 async def test_competing_consumers(client, sessions):
