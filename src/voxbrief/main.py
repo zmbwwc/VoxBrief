@@ -1,17 +1,21 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
+import httpx
 from fastapi import APIRouter, FastAPI, Query, Request, Response
 from python_multipart.exceptions import MultipartParseError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from starlette.datastructures import UploadFile
 
 from . import recordings, tasks
+from .ai import DeepSeek
 from .db import make_engine
 from .errors import ApiError, install_errors
 from .schemas import Accepted, PathID, RecordingDetail, RecordingPage, TaskInfo
 from .settings import Settings
 from .storage import Storage
+from .worker import consume
 
 router = APIRouter(prefix="/v1")
 
@@ -81,7 +85,7 @@ async def recording_detail(id: PathID, request: Request) -> RecordingDetail:
     return await recordings.detail(request.app.state.sessions, id)
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, *, start_workers: bool = True) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         cfg = settings or Settings()
@@ -95,7 +99,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         engine = make_engine(cfg.database_url)
         app.state.sessions = async_sessionmaker(engine, expire_on_commit=False)
         try:
-            yield
+            async with httpx.AsyncClient() as client:
+                model = DeepSeek(client, cfg)
+                workers = []
+                if start_workers:
+                    for _ in range(cfg.worker_concurrency):
+                        workers.append(
+                            asyncio.create_task(
+                                consume(
+                                    app.state.sessions,
+                                    app.state.storage,
+                                    model,
+                                    cfg.poll_interval_seconds,
+                                )
+                            )
+                        )
+                try:
+                    yield
+                finally:
+                    for worker in workers:
+                        worker.cancel()
+                    await asyncio.gather(*workers, return_exceptions=True)
         finally:
             await engine.dispose()
 

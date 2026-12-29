@@ -51,7 +51,7 @@ async def client(sessions, database_url, tmp_path):
     cfg = Settings(
         _env_file=None, database_url=database_url, storage_root=tmp_path, deepseek_api_key="offline"
     )
-    app = create_app(cfg)
+    app = create_app(cfg, start_workers=False)
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
