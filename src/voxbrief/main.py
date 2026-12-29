@@ -1,0 +1,90 @@
+import logging
+from contextlib import asynccontextmanager
+
+from fastapi import APIRouter, FastAPI, Request, Response
+from python_multipart.exceptions import MultipartParseError
+from sqlalchemy.ext.asyncio import async_sessionmaker
+from starlette.datastructures import UploadFile
+
+from . import recordings, tasks
+from .db import make_engine
+from .errors import ApiError, install_errors
+from .schemas import Accepted, PathID, TaskInfo
+from .settings import Settings
+from .storage import Storage
+
+router = APIRouter(prefix="/v1")
+
+UPLOAD_BODY = {
+    "requestBody": {
+        "required": True,
+        "content": {
+            "multipart/form-data": {
+                "schema": {
+                    "type": "object",
+                    "required": ["file"],
+                    "properties": {"file": {"type": "string", "format": "binary"}},
+                }
+            }
+        },
+    }
+}
+
+
+@router.post("/recordings", status_code=202, openapi_extra=UPLOAD_BODY, summary="上传录音")
+async def upload_recording(request: Request, response: Response) -> Accepted:
+    media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if request.headers.get("content-length") == "0":
+        raise ApiError(400, "FILE_REQUIRED", "请上传录音", "file")
+    if media_type != "multipart/form-data":
+        raise ApiError(415, "UNSUPPORTED_MEDIA_TYPE", "请使用 multipart/form-data 上传")
+
+    state = request.app.state
+    try:
+        async with request.form() as form:
+            files = form.getlist("file")
+            if not files:
+                raise ApiError(400, "FILE_REQUIRED", "请上传录音", "file")
+            file = files[0]
+            if len(files) != 1 or not isinstance(file, UploadFile) or not file.filename:
+                raise ApiError(400, "INVALID_FILE_FIELD", "请提交一个有文件名的录音", "file")
+            accepted = await recordings.upload(
+                state.sessions, state.storage, file.file, file.filename, request.state.request_id
+            )
+    except MultipartParseError as exc:
+        raise ApiError(400, "INVALID_MULTIPART", "表单格式错误", "file") from exc
+
+    response.headers["Location"] = f"/v1/tasks/{accepted.task_id}"
+    return accepted
+
+
+@router.get("/tasks/{task_id}", summary="查询任务进度")
+async def task_status(task_id: PathID, request: Request) -> TaskInfo:
+    return await tasks.get_task(request.app.state.sessions, task_id)
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        cfg = settings or Settings()
+        if not cfg.deepseek_api_key.get_secret_value().strip():
+            raise RuntimeError("请配置 DEEPSEEK_API_KEY")
+        logging.basicConfig(
+            level=cfg.log_level,
+            format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        )
+        app.state.storage = Storage(cfg.storage_root)
+        engine = make_engine(cfg.database_url)
+        app.state.sessions = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            yield
+        finally:
+            await engine.dispose()
+
+    app = FastAPI(title="VoxBrief", version="1.0", lifespan=lifespan)
+    install_errors(app)
+    app.include_router(router)
+    return app
+
+
+app = create_app()
