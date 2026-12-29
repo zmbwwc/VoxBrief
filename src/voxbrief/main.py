@@ -15,7 +15,7 @@ from .errors import ApiError, install_errors
 from .schemas import Accepted, PathID, RecordingDetail, RecordingPage, TaskInfo
 from .settings import Settings
 from .storage import Storage
-from .worker import consume
+from .worker import consume, recover
 
 router = APIRouter(prefix="/v1")
 
@@ -126,6 +126,8 @@ def create_app(settings: Settings | None = None, *, start_workers: bool = True) 
                 model = DeepSeek(client, cfg)
                 workers = []
                 if start_workers:
+                    await recordings.resume_deletions(app.state.sessions, app.state.storage)
+                    await recover(app.state.sessions)
                     for _ in range(cfg.worker_concurrency):
                         workers.append(
                             asyncio.create_task(

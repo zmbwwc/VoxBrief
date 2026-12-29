@@ -129,3 +129,20 @@ async def remove(sessions, storage: Storage, recording_id: UUID, request_id: str
             await db.execute(delete(Task).where(Task.recording_id == recording_id))
     log.info("request=%s recording=%s 开始清理", request_id, recording_id)
     await finish_delete(sessions, storage, recording_id, key)
+
+
+async def resume_deletions(sessions, storage: Storage):
+    async with sessions() as db:
+        pending = (
+            await db.execute(
+                select(Recording.id, Recording.storage_key).where(
+                    Recording.deleting_at.is_not(None)
+                )
+            )
+        ).all()
+    for recording_id, key in pending:
+        try:
+            await finish_delete(sessions, storage, recording_id, key)
+        except ApiError:
+            # 保留删除标记，单个文件错误不影响其他录音启动。
+            continue

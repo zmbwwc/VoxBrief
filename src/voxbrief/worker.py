@@ -26,7 +26,24 @@ class Job:
     transcript: str | None
 
 
-async def claim(sessions) -> Job | None:
+async def recover(sessions, token: UUID | None = None):
+    """完整恢复只在单实例启动前进行，运行时只恢复本协程持有的任务。"""
+    conditions = [Task.status.in_(("transcribing", "summarizing"))]
+    if token is not None:
+        conditions.append(Task.claim_token == token)
+    async with sessions.begin() as db:
+        ids = (await db.scalars(select(Task.id).where(*conditions).with_for_update())).all()
+        if ids:
+            await db.execute(
+                update(Task)
+                .where(Task.id.in_(ids))
+                .values(status="pending", claim_token=None, next_run_at=NOW)
+            )
+    for task_id in ids:
+        log.info("task=%s 中断恢复 status=pending", task_id)
+
+
+async def claim(sessions, token: UUID | None = None) -> Job | None:
     """只在领取时持有行锁，耗时处理开始前释放连接。"""
     async with sessions.begin() as db:
         task = await db.scalar(
@@ -43,7 +60,7 @@ async def claim(sessions) -> Job | None:
             select(Recording.storage_key).where(Recording.id == task.recording_id)
         )
         task.status = "summarizing" if task.transcript else "transcribing"
-        task.claim_token = uuid4()
+        task.claim_token = token or uuid4()
         task.run_no += 1
         if task.started_at is None:
             task.started_at = NOW
@@ -137,12 +154,20 @@ async def process(sessions, storage: Storage, model: DeepSeek, job: Job):
 
 async def consume(sessions, storage, model, interval: float):
     while True:
+        token = uuid4()
         try:
-            job = await claim(sessions)
+            job = await claim(sessions, token)
             if job is None:
                 await asyncio.sleep(interval)
             else:
                 await process(sessions, storage, model, job)
-        except SQLAlchemyError as exc:
-            log.error("数据库操作失败 %s", type(exc).__name__)
-            await asyncio.sleep(2)
+        except Exception as exc:
+            log.error("任务调度中断 %s", type(exc).__name__)
+            # 即便领取或写回时丢失提交确认，也能按本轮标识查回未结束的任务。
+            while True:
+                await asyncio.sleep(2)
+                try:
+                    await recover(sessions, token)
+                    break
+                except SQLAlchemyError as error:
+                    log.warning("等待数据库恢复 %s", type(error).__name__)

@@ -1,11 +1,11 @@
 import asyncio
 from datetime import datetime, timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 from sqlalchemy import update
 
-from voxbrief import worker
+from voxbrief import recordings, worker
 from voxbrief.ai import DeepSeek, ProcessingError, Summary
 from voxbrief.db import NOW, Task
 from voxbrief.main import create_app
@@ -193,11 +193,8 @@ async def test_delete_can_resume_after_file_error(client, monkeypatch, tmp_path)
     ids = await upload(client)
     rec = "/v1/recordings/" + ids["recording_id"]
 
-    def busy(self, key):
-        raise PermissionError
-
     with monkeypatch.context() as patch:
-        patch.setattr(Storage, "remove", busy)
+        patch.setattr(Storage, "remove", Mock(side_effect=PermissionError))
         response = await client.delete(rec)
     assert response.status_code == 503 and response.json()["code"] == "CLEANUP_PENDING"
     assert (await client.get(rec)).status_code == 404
@@ -243,3 +240,53 @@ async def test_retry_budget_is_shared_across_stages(client, sessions, tmp_path, 
     retry = await client.post(path + "/retry")
     assert retry.status_code == 202
     assert (await client.get(retry.headers["location"])).json()["next_stage"] == "summarizing"
+
+
+async def test_recover_resumes_interrupted_stage_only(client, sessions):
+    first = await upload(client)
+    transcribing = await worker.claim(sessions)
+    second = await upload(client)
+    summarizing = await worker.claim(sessions)
+    assert await worker.transition(
+        sessions, summarizing, "transcribing", "summarizing", transcript="已保存"
+    )
+    queued = await upload(client)
+    path = "/v1/tasks/"
+    before = (await client.get(path + queued["task_id"])).json()
+
+    await worker.recover(sessions, transcribing.token)
+    assert (await client.get(path + second["task_id"])).json()["status"] == "summarizing"
+    await worker.recover(sessions)
+    for data, expected in [(first, "transcribing"), (second, "summarizing")]:
+        info = (await client.get(path + data["task_id"])).json()
+        assert info["status"] == "pending" and info["next_stage"] == expected
+        assert info["run_no"] == 1 and info["retry_count"] == 0
+    assert (await client.get(path + queued["task_id"])).json() == before
+
+    jobs = [await worker.claim(sessions) for _ in range(3)]
+    continued = next(job for job in jobs if job.id == summarizing.id)
+    assert continued.transcript == "已保存" and continued.run_no == 2
+    assert not await worker.transition(
+        sessions,
+        summarizing,
+        "summarizing",
+        "done",
+        result={"summary": "过期结果", "todos": [], "key_points": []},
+        claim_token=None,
+        finished_at=NOW,
+    )
+    assert (await client.get(path + second["task_id"])).json()["status"] == "summarizing"
+
+
+async def test_resume_incomplete_delete(client, sessions, tmp_path, monkeypatch):
+    deleted = await upload(client)
+    path = "/v1/recordings/" + deleted["recording_id"]
+    with monkeypatch.context() as patch:
+        patch.setattr(Storage, "remove", Mock(side_effect=PermissionError))
+        assert (await client.delete(path)).status_code == 503
+
+    kept = await upload(client)
+    await recordings.resume_deletions(sessions, Storage(tmp_path))
+    assert (await client.delete(path)).status_code == 404
+    assert (await client.get("/v1/recordings/" + kept["recording_id"])).status_code == 200
+    assert len(list((tmp_path / "recordings").iterdir())) == 1
