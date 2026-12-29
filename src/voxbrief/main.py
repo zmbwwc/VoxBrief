@@ -4,9 +4,9 @@ from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import APIRouter, FastAPI, Query, Request, Response
-from python_multipart.exceptions import MultipartParseError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 from . import recordings, tasks
 from .ai import DeepSeek
@@ -44,6 +44,33 @@ UPLOAD_BODY = {
 }
 
 
+class UploadParser(MultiPartParser):
+    complete = False
+
+    def on_end(self) -> None:
+        self.complete = True
+
+
+@asynccontextmanager
+async def upload_form(request: Request):
+    async def chunks():
+        async for chunk in request.stream():
+            yield chunk
+        # 在解析器内报错，让它同时关闭已完成和未完成的临时文件。
+        if not parser.complete:
+            raise MultiPartException("缺少表单结束边界")
+
+    parser = UploadParser(request.headers, chunks())
+    try:
+        form = await parser.parse()
+    except MultiPartException as exc:
+        raise ApiError(400, "INVALID_MULTIPART", "表单格式错误", "file") from exc
+    try:
+        yield form
+    finally:
+        await form.close()
+
+
 @router.post(
     "/recordings",
     status_code=202,
@@ -68,24 +95,21 @@ async def upload_recording(request: Request, response: Response) -> Accepted:
         )
 
     state = request.app.state
-    try:
-        async with request.form() as form:
-            files = form.getlist("file")
-            if not files:
-                raise ApiError(400, "FILE_REQUIRED", "请上传录音", "file")
-            file = files[0]
-            if len(files) != 1 or not isinstance(file, UploadFile) or not file.filename:
-                raise ApiError(400, "INVALID_FILE_FIELD", "请提交一个有文件名的录音", "file")
-            accepted, created = await recordings.upload(
-                state.sessions,
-                state.storage,
-                file.file,
-                file.filename,
-                request.state.request_id,
-                key,
-            )
-    except MultipartParseError as exc:
-        raise ApiError(400, "INVALID_MULTIPART", "表单格式错误", "file") from exc
+    async with upload_form(request) as form:
+        files = form.getlist("file")
+        if not files:
+            raise ApiError(400, "FILE_REQUIRED", "请上传录音", "file")
+        file = files[0]
+        if len(files) != 1 or not isinstance(file, UploadFile) or not file.filename:
+            raise ApiError(400, "INVALID_FILE_FIELD", "请提交一个有文件名的录音", "file")
+        accepted, created = await recordings.upload(
+            state.sessions,
+            state.storage,
+            file.file,
+            file.filename,
+            request.state.request_id,
+            key,
+        )
 
     if not created:
         response.status_code = 200
@@ -180,7 +204,7 @@ def create_app(settings: Settings | None = None, *, start_workers: bool = True) 
             await engine.dispose()
 
     app = FastAPI(title="VoxBrief", version="1.0", lifespan=lifespan)
-    install_errors(app)
+    install_errors(app, router)
     app.include_router(router)
     return app
 

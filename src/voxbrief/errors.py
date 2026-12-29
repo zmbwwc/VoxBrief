@@ -1,11 +1,12 @@
 import logging
 from uuid import uuid4
 
-from fastapi import FastAPI, Request
+from fastapi import APIRouter, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException
+from starlette.routing import Match
 
 log = logging.getLogger(__name__)
 
@@ -19,7 +20,7 @@ class ApiError(Exception):
         self.field = field
 
 
-def install_errors(app: FastAPI):
+def install_errors(app: FastAPI, router: APIRouter):
     def error_body(request, error, headers=None):
         return JSONResponse(
             status_code=error.status,
@@ -64,10 +65,20 @@ def install_errors(app: FastAPI):
 
     @app.exception_handler(HTTPException)
     async def http_error(request, exc):
+        headers = dict(exc.headers or {})
         if exc.status_code == 405:
             err = ApiError(405, "METHOD_NOT_ALLOWED", "不支持该请求方法")
+            # 框架只返回首条匹配路由的方法，合并同一路径的其他方法和隐式 HEAD。
+            methods = set()
+            for route in router.routes:
+                if route.matches(request.scope)[0] == Match.PARTIAL:
+                    methods.update(route.methods)
+            if "GET" in methods:
+                methods.add("HEAD")
+            if methods:
+                headers["Allow"] = ", ".join(sorted(methods))
         elif exc.status_code == 400:
             err = ApiError(400, "INVALID_MULTIPART", "表单格式错误", "file")
         else:
             err = ApiError(404, "ROUTE_NOT_FOUND", "接口不存在")
-        return error_body(request, err, exc.headers)
+        return error_body(request, err, headers)

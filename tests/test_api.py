@@ -187,3 +187,32 @@ async def test_form_and_route_errors(client):
         assert set(response.json()) == {"code", "message", "field", "request_id"}
         assert response.headers["x-request-id"] == response.json()["request_id"]
         assert response.headers["cache-control"] == "no-store"
+
+
+async def test_upload_requires_closing_boundary(client, tmp_path):
+    headers = {"Content-Type": 'multipart/form-data; boundary="b"'}
+    part = b'Content-Disposition: form-data; name="file"; filename="a.wav"\r\n\r\naudio'
+    body = b"--b\r\n" + part + b"\r\n--b"
+    for ending in (b"\r\n", b"\r\n" + part, b"-"):
+        response = await client.post("/v1/recordings", headers=headers, content=body + ending)
+        assert response.status_code == 400 and response.json()["code"] == "INVALID_MULTIPART"
+    assert (await client.get("/v1/recordings")).json()["total"] == 0
+    assert not list((tmp_path / "recordings").iterdir())
+
+    async def chunks():
+        yield body + b"-"
+        yield b"-"
+
+    response = await client.post("/v1/recordings", headers=headers, content=chunks())
+    assert response.status_code == 202
+
+
+async def test_allow_includes_all_methods_for_path(client):
+    for path, expected in [
+        ("/v1/recordings", {"GET", "HEAD", "POST"}),
+        (f"/v1/recordings/{uuid4()}", {"GET", "HEAD", "DELETE"}),
+        ("/docs", {"GET", "HEAD"}),
+    ]:
+        response = await client.put(path)
+        assert response.status_code == 405
+        assert {method.strip() for method in response.headers["Allow"].split(",")} == expected
