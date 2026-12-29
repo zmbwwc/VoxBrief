@@ -20,6 +20,15 @@ from .worker import consume, recover
 router = APIRouter(prefix="/v1")
 
 UPLOAD_BODY = {
+    "parameters": [
+        {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": False,
+            "schema": {"type": "string", "pattern": "^[!-~]{1,128}$"},
+            "description": "同一次上传重发时使用相同的键",
+        }
+    ],
     "requestBody": {
         "required": True,
         "content": {
@@ -31,17 +40,32 @@ UPLOAD_BODY = {
                 }
             }
         },
-    }
+    },
 }
 
 
-@router.post("/recordings", status_code=202, openapi_extra=UPLOAD_BODY, summary="上传录音")
+@router.post(
+    "/recordings",
+    status_code=202,
+    openapi_extra=UPLOAD_BODY,
+    summary="上传录音",
+    responses={200: {"model": Accepted, "description": "重复上传命中原始任务"}},
+)
 async def upload_recording(request: Request, response: Response) -> Accepted:
     media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
     if request.headers.get("content-length") == "0":
         raise ApiError(400, "FILE_REQUIRED", "请上传录音", "file")
     if media_type != "multipart/form-data":
         raise ApiError(415, "UNSUPPORTED_MEDIA_TYPE", "请使用 multipart/form-data 上传")
+
+    keys = request.headers.getlist("Idempotency-Key")
+    key = keys[0].encode("latin-1") if keys else None
+    if key is not None and (
+        len(keys) != 1 or not 1 <= len(key) <= 128 or any(b < 33 or b > 126 for b in key)
+    ):
+        raise ApiError(
+            400, "INVALID_IDEMPOTENCY_KEY", "请使用 1 至 128 个可见 ASCII 字符", "Idempotency-Key"
+        )
 
     state = request.app.state
     try:
@@ -52,12 +76,19 @@ async def upload_recording(request: Request, response: Response) -> Accepted:
             file = files[0]
             if len(files) != 1 or not isinstance(file, UploadFile) or not file.filename:
                 raise ApiError(400, "INVALID_FILE_FIELD", "请提交一个有文件名的录音", "file")
-            accepted = await recordings.upload(
-                state.sessions, state.storage, file.file, file.filename, request.state.request_id
+            accepted, created = await recordings.upload(
+                state.sessions,
+                state.storage,
+                file.file,
+                file.filename,
+                request.state.request_id,
+                key,
             )
     except MultipartParseError as exc:
         raise ApiError(400, "INVALID_MULTIPART", "表单格式错误", "file") from exc
 
+    if not created:
+        response.status_code = 200
     response.headers["Location"] = f"/v1/tasks/{accepted.task_id}"
     return accepted
 

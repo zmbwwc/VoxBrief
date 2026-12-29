@@ -1,6 +1,10 @@
+import asyncio
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
+
+from voxbrief.storage import Storage
 
 
 @pytest.mark.parametrize("suffix", ["wav", "Mp3", "m4a", "aac"])
@@ -70,3 +74,47 @@ async def test_recording_pages(client):
     assert result["result"] is None and result["transcript"] is None
     assert (await client.get("/v1/recordings/invalid")).status_code == 400
     assert (await client.get(f"/v1/recordings/{uuid4()}")).status_code == 404
+
+
+async def test_upload_idempotency(client, tmp_path, monkeypatch):
+    path = "/v1/recordings"
+
+    async def send(key="Audio-1", content=b"audio", name="a.wav"):
+        return await client.post(
+            path, headers={"Idempotency-Key": key}, files={"file": (name, content)}
+        )
+
+    a, b = await asyncio.gather(send(), send())
+    assert sorted((a.status_code, b.status_code)) == [200, 202]
+    assert a.json() == b.json() and a.headers["location"] == b.headers["location"]
+    rec = path + "/" + a.json()["recording_id"]
+    assert (await send(name="renamed.MP3")).json() == a.json()
+    assert (await client.get(rec)).json()["original_filename"] == "a.wav"
+    conflict = await send(content=b"different")
+    assert conflict.status_code == 409 and conflict.json()["code"] == "IDEMPOTENCY_CONFLICT"
+    assert len(list((tmp_path / "recordings").iterdir())) == 1
+    assert (await send(key="audio-1")).status_code == 202
+    with monkeypatch.context() as patch:
+        patch.setattr(Storage, "remove", Mock(side_effect=PermissionError))
+        assert (await client.delete(rec)).status_code == 503
+    assert (await send(content=b"other")).json()["code"] == "RECORDING_DELETING"
+    assert (await client.delete(rec)).status_code == 204
+    new = await send()
+    assert new.status_code == 202 and new.json()["recording_id"] != a.json()["recording_id"]
+    assert (await client.get(path)).json()["total"] == 2
+    assert len(list((tmp_path / "recordings").iterdir())) == 2
+
+
+async def test_upload_key_validation(client):
+    for keys in [("",), ("k" * 129,), ("has space",), ("one", "two")]:
+        result = await client.post(
+            "/v1/recordings",
+            headers=[("Idempotency-Key", k) for k in keys],
+            files={"file": ("a.wav", b"")},
+        )
+        assert result.status_code == 400 and result.json()["code"] == "INVALID_IDEMPOTENCY_KEY"
+        assert result.json()["field"] == "Idempotency-Key"
+    response = await client.post(
+        "/v1/recordings", headers={"Idempotency-Key": "~" * 128}, files={"file": ("a.wav", b"")}
+    )
+    assert response.status_code == 202

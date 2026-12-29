@@ -4,7 +4,7 @@ from typing import BinaryIO
 from uuid import UUID, uuid4
 
 from sqlalchemy import delete, func, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import undefer
 
 from .db import NOW, Recording, Task
@@ -15,8 +15,29 @@ from .storage import Storage
 log = logging.getLogger(__name__)
 
 
-async def upload(sessions, storage: Storage, stream: BinaryIO, name: str, request_id: str):
-    saved = await asyncio.to_thread(storage.save, stream, name)
+async def existing_upload(sessions, key: bytes, digest: bytes) -> Accepted:
+    async with sessions() as db:
+        # 删除中的录音可能已经没有任务，仍应保留对幂等键的占用。
+        query = (
+            select(Recording, Task)
+            .outerjoin(Task, (Task.recording_id == Recording.id) & (Task.task_no == 1))
+            .where(Recording.idempotency_key == key)
+        )
+        row = (await db.execute(query)).one_or_none()
+        if row is None:
+            raise ApiError(503, "SERVICE_UNAVAILABLE", "录音状态已改变，请重新上传")
+        recording, first = row
+        if recording.deleting_at is not None:
+            raise ApiError(409, "RECORDING_DELETING", "该录音正在清理")
+        if recording.content_sha256 != digest:
+            raise ApiError(409, "IDEMPOTENCY_CONFLICT", "同一幂等键对应的文件内容不一致")
+        return Accepted(recording_id=recording.id, task_id=first.id, status=first.status)
+
+
+async def upload(
+    sessions, storage: Storage, stream: BinaryIO, name: str, request_id: str, key: bytes | None
+) -> tuple[Accepted, bool]:
+    saved = await asyncio.to_thread(storage.save, stream, name, key is not None)
     recording_id, task_id = uuid4(), uuid4()
     flushed = False
     try:
@@ -27,19 +48,30 @@ async def upload(sessions, storage: Storage, stream: BinaryIO, name: str, reques
                     original_filename=saved.name,
                     storage_key=saved.key,
                     size_bytes=saved.size,
+                    idempotency_key=key,
+                    content_sha256=saved.digest,
                 )
             )
             await db.flush()
             db.add(Task(id=task_id, recording_id=recording_id, task_no=1))
             await db.flush()
             flushed = True
-    except Exception:
+    except Exception as exc:
         # 提交确认丢失时文件可能已被引用，不能贸然清理。
         if not flushed:
             await asyncio.to_thread(storage.remove, saved.key)
+        if isinstance(exc, IntegrityError) and key is not None and exc.orig.args[0] == 1062:
+            hit = await existing_upload(sessions, key, saved.digest)
+            log.info(
+                "request=%s recording=%s task=%s 幂等命中",
+                request_id,
+                hit.recording_id,
+                hit.task_id,
+            )
+            return hit, False
         raise
     log.info("request=%s recording=%s task=%s status=pending", request_id, recording_id, task_id)
-    return Accepted(recording_id=recording_id, task_id=task_id, status="pending")
+    return Accepted(recording_id=recording_id, task_id=task_id, status="pending"), True
 
 
 def latest_query():

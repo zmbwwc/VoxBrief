@@ -123,7 +123,11 @@ async def fail_summary(sessions):
 
 
 async def test_retry_keeps_history_and_reuses_transcript(client, sessions):
-    ids = await upload(client)
+    request = {
+        "files": {"file": ("demo.wav", b"test")},
+        "headers": {"Idempotency-Key": "retry-test"},
+    }
+    ids = (await client.post("/v1/recordings", **request)).json()
     task = "/v1/tasks/" + ids["task_id"]
     rec = "/v1/recordings/" + ids["recording_id"]
     retry = task + "/retry"
@@ -150,6 +154,8 @@ async def test_retry_keeps_history_and_reuses_transcript(client, sessions):
     assert repeated.status_code == 200 and repeated.headers["location"] == task2
     assert repeated.json()["status"] == "failed"
     assert (await client.get(task)).json() == old
+    original = await client.post("/v1/recordings", **request)
+    assert original.status_code == 200 and original.json() == {**ids, "status": "failed"}
     latest = (await client.get(rec)).json()["latest_task"]
     assert latest["task_no"] == 3 and latest["task_id"] == third.json()["task_id"]
     assert (await client.get("/v1/recordings")).json()["items"][0]["latest_task"] == latest
