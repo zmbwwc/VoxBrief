@@ -25,6 +25,7 @@ class Storage:
         for folder in (self.staging, self.recordings):
             folder.mkdir(parents=True, exist_ok=True)
 
+    # 分块保存录音并校验大小，按需计算文件的 SHA-256。
     def save(self, stream: BinaryIO, filename: str, hash_content: bool = False) -> SavedFile:
         name = filename.replace("\\", "/").split("/")[-1]
         suffix = Path(name).suffix.lower().lstrip(".")

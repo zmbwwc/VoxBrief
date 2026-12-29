@@ -54,6 +54,7 @@ class DeepSeek:
         self.client = client
         self.settings = settings
 
+    # 调用 DeepSeek 生成摘要、要点和待办，并校验返回格式。
     async def summarize(self, transcript: str) -> Summary:
         cfg = self.settings
         try:

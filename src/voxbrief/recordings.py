@@ -15,6 +15,7 @@ from .storage import Storage
 log = logging.getLogger(__name__)
 
 
+# 核对同一幂等键下的文件内容，一致时返回原录音和首个任务。
 async def existing_upload(sessions, key: bytes, digest: bytes) -> Accepted:
     async with sessions() as db:
         # 删除中的录音可能已经没有任务，仍应保留对幂等键的占用。
@@ -34,6 +35,7 @@ async def existing_upload(sessions, key: bytes, digest: bytes) -> Accepted:
         return Accepted(recording_id=recording.id, task_id=first.id, status=first.status)
 
 
+# 保存录音文件，在同一事务中创建录音记录和首个处理任务。
 async def upload(
     sessions, storage: Storage, stream: BinaryIO, name: str, request_id: str, key: bytes | None
 ) -> tuple[Accepted, bool]:
@@ -99,6 +101,7 @@ def item(recording: Recording, task: Task) -> RecordingItem:
     )
 
 
+# 按创建时间倒序分页查询录音，附带每条录音的最新任务状态。
 async def list_recordings(sessions, page: int, page_size: int) -> RecordingPage:
     async with sessions() as db:
         await db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
@@ -118,6 +121,7 @@ async def list_recordings(sessions, page: int, page_size: int) -> RecordingPage:
         return RecordingPage(page=page, page_size=page_size, total=total, items=items)
 
 
+# 查询录音详情，返回最新任务已生成的转写文本和摘要。
 async def detail(sessions, recording_id: UUID) -> RecordingDetail:
     async with sessions() as db:
         query = (
@@ -134,6 +138,7 @@ async def detail(sessions, recording_id: UUID) -> RecordingDetail:
         )
 
 
+# 移除音频文件，再清除已标记删除的录音记录。
 async def finish_delete(sessions, storage: Storage, recording_id: UUID, key: str):
     try:
         await asyncio.to_thread(storage.remove, key)
@@ -149,6 +154,7 @@ async def finish_delete(sessions, storage: Storage, recording_id: UUID, key: str
     log.info("recording=%s 清理完成", recording_id)
 
 
+# 删除录音及其全部任务和音频文件。
 async def remove(sessions, storage: Storage, recording_id: UUID, request_id: str):
     # 先撤销可见性和写入权。文件暂时被占用时，保留记录供下次清理。
     async with sessions.begin() as db:
@@ -163,6 +169,7 @@ async def remove(sessions, storage: Storage, recording_id: UUID, request_id: str
     await finish_delete(sessions, storage, recording_id, key)
 
 
+# 服务启动时继续清理已标记删除的录音。
 async def resume_deletions(sessions, storage: Storage):
     async with sessions() as db:
         pending = (

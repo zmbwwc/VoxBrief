@@ -11,6 +11,7 @@ from .schemas import Accepted, TaskError, TaskInfo
 log = logging.getLogger(__name__)
 
 
+# 查询指定任务的进度和错误信息，排队时给出下一处理阶段。
 async def get_task(sessions, task_id: UUID) -> TaskInfo:
     async with sessions() as db:
         row = (
@@ -45,6 +46,7 @@ async def get_task(sessions, task_id: UUID) -> TaskInfo:
         )
 
 
+# 为失败任务创建重试任务，重复请求返回同一个后继任务。
 async def retry(sessions, task_id: UUID, request_id: str) -> tuple[Accepted, bool]:
     async with sessions.begin() as db:
         # 重试和删除都先锁录音，再读取任务，避免两个请求同时创建后继。

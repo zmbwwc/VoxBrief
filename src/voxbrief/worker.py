@@ -26,6 +26,7 @@ class Job:
     transcript: str | None
 
 
+# 将中断的任务重新排队，保留已有转写和重试次数。
 async def recover(sessions, token: UUID | None = None):
     """完整恢复只在单实例启动前进行，运行时只恢复本协程持有的任务。"""
     conditions = [Task.status.in_(("transcribing", "summarizing"))]
@@ -43,6 +44,7 @@ async def recover(sessions, token: UUID | None = None):
         log.info("task=%s 中断恢复 status=pending", task_id)
 
 
+# 领取一条到期任务，根据是否已有转写文本确定起始阶段。
 async def claim(sessions, token: UUID | None = None) -> Job | None:
     """只在领取时持有行锁，耗时处理开始前释放连接。"""
     async with sessions.begin() as db:
@@ -82,6 +84,7 @@ async def claim(sessions, token: UUID | None = None) -> Job | None:
     return job
 
 
+# 仅当本轮仍持有执行权时，才更新任务状态和处理结果。
 async def transition(sessions, job: Job, stage: str, status: str, **values) -> bool:
     # 删除或重启后，旧协程的结果没有写入权。
     stmt = (
@@ -110,6 +113,7 @@ async def transition(sessions, job: Job, stage: str, status: str, **values) -> b
     return changed
 
 
+# 执行一轮录音处理，复用已有转写，失败时按剩余次数决定是否重试。
 async def process(sessions, storage: Storage, model: DeepSeek, job: Job):
     transcript = job.transcript
     stage = "summarizing" if transcript else "transcribing"
@@ -152,6 +156,7 @@ async def process(sessions, storage: Storage, model: DeepSeek, job: Job):
     )
 
 
+# 循环领取并处理到期任务，空闲时等待下一次轮询。
 async def consume(sessions, storage, model, interval: float):
     while True:
         token = uuid4()
