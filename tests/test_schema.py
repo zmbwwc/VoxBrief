@@ -3,7 +3,16 @@ from uuid import uuid4
 import pytest
 from sqlalchemy.exc import IntegrityError, OperationalError
 
-from voxbrief.db import Recording, Task
+from voxbrief.db import Recording, Task, make_engine
+
+
+def test_database_password_is_not_parsed_as_url(monkeypatch):
+    password = "p@ss%2F:/?#"
+    monkeypatch.setenv("DB_PASSWORD", password)
+    url = make_engine("mysql+asyncmy://voxbrief@db:3306/voxbrief").url
+    assert url.host == "db" and url.password == password
+    explicit = make_engine("mysql+asyncmy://user:local%40pw@localhost/test").url
+    assert explicit.password == "local@pw"
 
 
 async def test_active_slot_and_history(sessions):

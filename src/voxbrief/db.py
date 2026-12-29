@@ -1,3 +1,4 @@
+import os
 from datetime import datetime
 from uuid import UUID, uuid4
 
@@ -21,14 +22,20 @@ from sqlalchemy.dialects.mysql import (
     TINYINT,
     VARBINARY,
 )
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.types import TypeDecorator
 
 
 def make_engine(url: str) -> AsyncEngine:
+    # Compose 单独传入原始密码，避免 @、% 等字符被当作 URL 语法解析。
+    database = make_url(url)
+    password = os.getenv("DB_PASSWORD")
+    if database.password is None and password is not None:
+        database = database.set(password=password)
     return create_async_engine(
-        url,
+        database,
         isolation_level="READ COMMITTED",
         pool_pre_ping=True,
         connect_args={"init_command": "SET time_zone = '+00:00'"},

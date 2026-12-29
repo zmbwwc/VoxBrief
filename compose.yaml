@@ -1,4 +1,6 @@
-x-database-url: &database-url mysql+asyncmy://voxbrief:${DB_PASSWORD:-voxbrief_local}@db:3306/voxbrief
+x-database: &database
+  DATABASE_URL: mysql+asyncmy://voxbrief@db:3306/voxbrief
+  DB_PASSWORD: &db-password ${DB_PASSWORD:-voxbrief_local}
 
 services:
   db:
@@ -7,7 +9,7 @@ services:
       MYSQL_RANDOM_ROOT_PASSWORD: "yes"
       MYSQL_DATABASE: voxbrief
       MYSQL_USER: voxbrief
-      MYSQL_PASSWORD: ${DB_PASSWORD:-voxbrief_local}
+      MYSQL_PASSWORD: *db-password
     volumes:
       - mysql_data:/var/lib/mysql
     healthcheck:
@@ -22,8 +24,7 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    environment:
-      DATABASE_URL: *database-url
+    environment: *database
     command: ["alembic", "upgrade", "head"]
 
   app:
@@ -33,7 +34,7 @@ services:
       migrate:
         condition: service_completed_successfully
     environment:
-      DATABASE_URL: *database-url
+      <<: *database
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:?请在 .env 中设置 DeepSeek 密钥}
       DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
       LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-45}
