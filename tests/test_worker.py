@@ -151,3 +151,56 @@ async def test_retry_keeps_history_and_reuses_transcript(client, sessions):
     latest = (await client.get(rec)).json()["latest_task"]
     assert latest["task_no"] == 3 and latest["task_id"] == third.json()["task_id"]
     assert (await client.get("/v1/recordings")).json()["items"][0]["latest_task"] == latest
+
+
+async def test_delete_while_summarizing(client, sessions, tmp_path):
+    ids = await upload(client)
+    task = "/v1/tasks/" + ids["task_id"]
+    rec = "/v1/recordings/" + ids["recording_id"]
+    await fail_summary(sessions)
+    successor = (await client.post(task + "/retry")).headers["location"]
+    job = await worker.claim(sessions)
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    async def summarize(text):
+        started.set()
+        await resume.wait()
+        return Summary(summary=text, key_points=[], todos=[])
+
+    model = AsyncMock()
+    model.summarize = summarize
+    run = asyncio.create_task(worker.process(sessions, Storage(tmp_path), model, job))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        response = await client.delete(rec)
+        assert response.status_code == 204 and response.content == b""
+        assert response.headers["X-Request-ID"]
+        assert not list((tmp_path / "recordings").iterdir())
+    finally:
+        resume.set()
+        await run
+
+    assert (await client.get("/v1/recordings")).json()["total"] == 0
+    for path in (rec, task, successor):
+        assert (await client.get(path)).status_code == 404
+    assert (await client.post(task + "/retry")).status_code == 404
+    assert (await client.delete(rec)).status_code == 404
+
+
+async def test_delete_can_resume_after_file_error(client, monkeypatch, tmp_path):
+    ids = await upload(client)
+    rec = "/v1/recordings/" + ids["recording_id"]
+
+    def busy(self, key):
+        raise PermissionError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Storage, "remove", busy)
+        response = await client.delete(rec)
+    assert response.status_code == 503 and response.json()["code"] == "CLEANUP_PENDING"
+    assert (await client.get(rec)).status_code == 404
+    assert (await client.get("/v1/tasks/" + ids["task_id"])).status_code == 404
+    assert (await client.get("/v1/recordings")).json()["total"] == 0
+    assert len(list((tmp_path / "recordings").iterdir())) == 1
+    assert (await client.delete(rec)).status_code == 204
+    assert not list((tmp_path / "recordings").iterdir())

@@ -101,6 +101,13 @@ async def recording_detail(id: PathID, request: Request) -> RecordingDetail:
     return await recordings.detail(request.app.state.sessions, id)
 
 
+@router.delete("/recordings/{id}", status_code=204, summary="删除录音及全部任务")
+async def delete_recording(id: PathID, request: Request) -> Response:
+    state = request.app.state
+    await recordings.remove(state.sessions, state.storage, id, request.state.request_id)
+    return Response(status_code=204)
+
+
 def create_app(settings: Settings | None = None, *, start_workers: bool = True) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):

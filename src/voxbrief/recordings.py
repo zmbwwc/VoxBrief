@@ -3,10 +3,11 @@ import logging
 from typing import BinaryIO
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import undefer
 
-from .db import Recording, Task
+from .db import NOW, Recording, Task
 from .errors import ApiError
 from .schemas import Accepted, LatestTask, RecordingDetail, RecordingItem, RecordingPage
 from .storage import Storage
@@ -99,3 +100,32 @@ async def detail(sessions, recording_id: UUID) -> RecordingDetail:
         return RecordingDetail(
             **item(rec, task).model_dump(), transcript=task.transcript, result=task.result
         )
+
+
+async def finish_delete(sessions, storage: Storage, recording_id: UUID, key: str):
+    try:
+        await asyncio.to_thread(storage.remove, key)
+        async with sessions.begin() as db:
+            await db.execute(
+                delete(Recording).where(
+                    Recording.id == recording_id, Recording.deleting_at.is_not(None)
+                )
+            )
+    except (OSError, SQLAlchemyError) as exc:
+        log.warning("recording=%s 清理未完成 %s", recording_id, type(exc).__name__)
+        raise ApiError(503, "CLEANUP_PENDING", "录音已隐藏，请稍后再次删除") from exc
+    log.info("recording=%s 清理完成", recording_id)
+
+
+async def remove(sessions, storage: Storage, recording_id: UUID, request_id: str):
+    # 先撤销可见性和写入权。文件暂时被占用时，保留记录供下次清理。
+    async with sessions.begin() as db:
+        rec = await db.get(Recording, recording_id, with_for_update=True)
+        if rec is None:
+            raise ApiError(404, "RECORDING_NOT_FOUND", "录音不存在")
+        key = rec.storage_key
+        if rec.deleting_at is None:
+            rec.deleting_at = NOW
+            await db.execute(delete(Task).where(Task.recording_id == recording_id))
+    log.info("request=%s recording=%s 开始清理", request_id, recording_id)
+    await finish_delete(sessions, storage, recording_id, key)
