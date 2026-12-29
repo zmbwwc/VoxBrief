@@ -67,6 +67,22 @@ async def task_status(task_id: PathID, request: Request) -> TaskInfo:
     return await tasks.get_task(request.app.state.sessions, task_id)
 
 
+@router.post(
+    "/tasks/{task_id}/retry",
+    status_code=202,
+    responses={200: {"model": Accepted, "description": "已存在后继任务"}},
+    summary="重试失败任务",
+)
+async def retry_task(task_id: PathID, request: Request, response: Response) -> Accepted:
+    accepted, created = await tasks.retry(
+        request.app.state.sessions, task_id, request.state.request_id
+    )
+    if not created:
+        response.status_code = 200
+    response.headers["Location"] = f"/v1/tasks/{accepted.task_id}"
+    return accepted
+
+
 @router.get("/recordings", summary="分页查询录音")
 async def recording_list(
     request: Request,

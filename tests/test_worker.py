@@ -5,6 +5,7 @@ import httpx
 
 from voxbrief import worker
 from voxbrief.ai import DeepSeek, Summary
+from voxbrief.db import NOW
 from voxbrief.main import create_app
 from voxbrief.settings import Settings
 from voxbrief.storage import Storage
@@ -98,3 +99,55 @@ async def test_worker_limit(database_url, sessions, tmp_path, monkeypatch):
                 while (await states()).count("done") != 10:
                     await asyncio.sleep(0.02)
     assert peak == 3 and completed == 10
+
+
+async def fail_summary(sessions):
+    job = await worker.claim(sessions)
+    if not job.transcript:
+        assert await worker.transition(
+            sessions, job, "transcribing", "summarizing", transcript="测试原文"
+        )
+    assert await worker.transition(
+        sessions,
+        job,
+        "summarizing",
+        "failed",
+        claim_token=None,
+        finished_at=NOW,
+        error_stage="summarizing",
+        error_code="LLM_TIMEOUT",
+        error_message="摘要服务请求超时",
+    )
+
+
+async def test_retry_keeps_history_and_reuses_transcript(client, sessions):
+    ids = await upload(client)
+    task = "/v1/tasks/" + ids["task_id"]
+    rec = "/v1/recordings/" + ids["recording_id"]
+    retry = task + "/retry"
+    assert (await client.post(retry)).status_code == 409
+    await fail_summary(sessions)
+    old = (await client.get(task)).json()
+    assert old["status"] == "failed" and old["task_error"]["code"] == "LLM_TIMEOUT"
+
+    results = await asyncio.gather(client.post(retry), client.post(retry))
+    assert sorted(r.status_code for r in results) == [200, 202]
+    assert results[0].json() == results[1].json()
+    task2 = results[0].headers["location"]
+    assert task2 != task and task2 == results[1].headers["location"]
+    info = (await client.get(task2)).json()
+    assert info["task_no"] == 2 and info["source_task_id"] == ids["task_id"]
+    assert info["run_no"] == info["retry_count"] == 0
+    assert info["next_stage"] == "summarizing"
+    assert (await client.get(rec)).json()["transcript"] == "测试原文"
+
+    await fail_summary(sessions)
+    third = await client.post(task2 + "/retry")
+    assert third.status_code == 202
+    repeated = await client.post(retry)
+    assert repeated.status_code == 200 and repeated.headers["location"] == task2
+    assert repeated.json()["status"] == "failed"
+    assert (await client.get(task)).json() == old
+    latest = (await client.get(rec)).json()["latest_task"]
+    assert latest["task_no"] == 3 and latest["task_id"] == third.json()["task_id"]
+    assert (await client.get("/v1/recordings")).json()["items"][0]["latest_task"] == latest
